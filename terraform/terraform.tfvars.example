@@ -1,0 +1,6 @@
+project_id         = ""
+region             = "us-central1"
+zone               = "us-central1-f"
+machine_type       = "e2-micro"
+student_identifier = ""
+admin_ipv4         = ""
