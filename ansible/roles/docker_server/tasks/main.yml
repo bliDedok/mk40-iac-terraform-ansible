@@ -1,0 +1,239 @@
+---
+# Lab 6, Ubuntu 24.04 di Compute Engine. install_python_debian membutuhkan ansible-core 2.20+.
+- name: Daftarkan repositori APT resmi Docker untuk Ubuntu
+  ansible.builtin.deb822_repository:
+    name: docker
+    types: [deb]
+    uris: [https://download.docker.com/linux/ubuntu]
+    suites: ["{{ ansible_facts['distribution_release'] }}"]
+    components: [stable]
+    signed_by: https://download.docker.com/linux/ubuntu/gpg
+    install_python_debian: true
+    state: present
+  register: docker_repo
+  retries: 3
+  delay: 10
+  until: docker_repo is succeeded
+
+- name: Pasang Docker Engine, Compose, UFW dan dependensi
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - ufw
+      - python3-requests
+      - python3-docker
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+    cache_valid_time: "{{ 0 if docker_repo.changed else 3600 }}"
+    lock_timeout: 180
+
+- name: Jalankan Docker dan aktifkan saat boot
+  ansible.builtin.systemd_service:
+    name: docker
+    state: started
+    enabled: true
+
+# Grup docker dibuat oleh paket Docker dan memberikan hak setara root pada host.
+- name: Buat akun operasional devops_ops untuk praktikum
+  ansible.builtin.user:
+    name: devops_ops
+    shell: /bin/bash
+    groups: [sudo, docker]
+    append: true
+    create_home: true
+    state: present
+
+- name: Pasang kunci publik dari Mac untuk login devops_ops
+  ansible.posix.authorized_key:
+    user: devops_ops
+    key: "{{ lookup('ansible.builtin.file', lab_public_key) }}"
+    state: present
+
+# Verifikasi SC-04 menjalankan sudo ufw status tanpa terminal interaktif.
+- name: Izinkan pemeriksaan status UFW tanpa meminta kata sandi
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/90-lab6-ufw-status
+    owner: root
+    group: root
+    mode: "0440"
+    content: |
+      devops_ops ALL=(root) NOPASSWD: /usr/sbin/ufw status
+    validate: /usr/sbin/visudo -cf %s
+
+- name: Izinkan SSH dan HTTP lab sebelum mengaktifkan UFW
+  community.general.ufw:
+    rule: allow
+    proto: tcp
+    to_port: "{{ item }}"
+  loop:
+    - "22"
+    - "8080"
+
+- name: Aktifkan UFW dan tolak koneksi masuk lain secara default
+  community.general.ufw:
+    default: deny
+    direction: incoming
+    state: enabled
+
+# SC-06. Hanya tiga berkas aplikasi yang disalin ke direktori build.
+- name: Buat direktori data persisten Campus Helpdesk
+  ansible.builtin.file:
+    path: /opt/helpdesk-data
+    state: directory
+    owner: devops_ops
+    group: devops_ops
+    mode: "0750"
+  register: helpdesk_data
+
+- name: Siapkan direktori build FastAPI
+  ansible.builtin.file:
+    path: /opt/campus-helpdesk-api
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Salin kode FastAPI dan Dockerfile dari repositori
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../app/{{ item }}"
+    dest: "/opt/campus-helpdesk-api/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - Dockerfile
+    - requirements.txt
+    - main.py
+  register: helpdesk_files
+
+# Isi berkas yang sama menghasilkan tag yang sama untuk eksekusi berikutnya.
+- name: Hitung tag image dari checksum ketiga berkas aplikasi
+  ansible.builtin.set_fact:
+    helpdesk_tag: "lab6-{{ (helpdesk_files.results | map(attribute='checksum') | join | hash('sha256'))[:16] }}"
+
+- name: Build image multi-stage pada VM jika tag belum tersedia
+  community.docker.docker_image_build:
+    name: campus-helpdesk-api
+    tag: "{{ helpdesk_tag }}"
+    path: /opt/campus-helpdesk-api
+    rebuild: never
+
+- name: Jalankan API pada port 8080 dan tunggu health check
+  community.docker.docker_container:
+    name: campus-helpdesk-api
+    image: "campus-helpdesk-api:{{ helpdesk_tag }}"
+    pull: never
+    state: healthy
+    healthy_wait_timeout: 120
+    restart_policy: unless-stopped
+    user: "{{ helpdesk_data.uid }}:{{ helpdesk_data.gid }}"
+    read_only: true
+    cap_drop: [ALL]
+    volumes:
+      - "/opt/helpdesk-data:/opt/helpdesk-data:rw"
+    published_ports:
+      - "{{ ansible_facts['default_ipv4']['address'] }}:8080:8080"
+    timeout: 180
+
+- name: Periksa respons JSON API dari dalam VM
+  ansible.builtin.uri:
+    url: "http://{{ ansible_facts['default_ipv4']['address'] }}:8080/{{ item }}"
+    use_proxy: false
+    status_code: 200
+    return_content: true
+  loop:
+    - healthz
+    - api/incidents
+  register: helpdesk_check
+
+- name: Pastikan API mengembalikan status, identitas, dan tiket
+  ansible.builtin.assert:
+    that:
+      - helpdesk_check.results[0].json.status == 'ok'
+      - helpdesk_check.results[1].json.nim | length > 0
+      - helpdesk_check.results[1].json.incidents | length > 0
+    fail_msg: "Periksa kembali kedua endpoint di app/main.py."
+
+# Uji sesi baru dari Mac dengan kunci yang sama seperti di inventory.ini.
+- name: Pastikan akses SSH non-root dengan kunci berfungsi sebelum mengubah SSH
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - PreferredAuthentications=publickey
+      - -o
+      - IdentitiesOnly=yes
+      - -o
+      - StrictHostKeyChecking=yes
+      - -o
+      - ControlPath=none
+      - -o
+      - ConnectTimeout=12
+      - -i
+      - "{{ hostvars[inventory_hostname].ansible_ssh_private_key_file | expanduser }}"
+      - -p
+      - "{{ hostvars[inventory_hostname].ansible_port | default(22) | string }}"
+      - "{{ hostvars[inventory_hostname].ansible_user }}@{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}"
+      - id -u
+  delegate_to: localhost
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  become: false
+  register: lab_ssh_key_test
+  changed_when: false
+  failed_when: lab_ssh_key_test.rc != 0 or (lab_ssh_key_test.stdout | trim | int) == 0
+
+# Letakkan aturan di awal berkas, sebelum Include bawaan Ubuntu.
+- name: Nonaktifkan login SSH langsung sebagai root
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^PermitRootLogin[ \t]+.*# MK40 Lab 6$'
+    line: 'PermitRootLogin no # MK40 Lab 6'
+    insertbefore: BOF
+    backup: true
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Restart SSH Service
+
+- name: Nonaktifkan autentikasi SSH dengan kata sandi
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: '^PasswordAuthentication[ \t]+.*# MK40 Lab 6$'
+    line: 'PasswordAuthentication no # MK40 Lab 6'
+    insertbefore: BOF
+    backup: true
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Restart SSH Service
+
+- name: Periksa konfigurasi efektif sebelum menjalankan handler
+  ansible.builtin.command: /usr/sbin/sshd -T
+  register: lab_sshd
+  changed_when: false
+
+- name: Konfirmasi login dengan kunci dan kedua aturan SSH
+  ansible.builtin.assert:
+    that:
+      - "'permitrootlogin no' in (lab_sshd.stdout | lower).splitlines()"
+      - "'passwordauthentication no' in (lab_sshd.stdout | lower).splitlines()"
+      - "'pubkeyauthentication yes' in (lab_sshd.stdout | lower).splitlines()"
+    success_msg: "PermitRootLogin no | PasswordAuthentication no | PubkeyAuthentication yes"
+    fail_msg: "Periksa konfigurasi aktif dengan sudo sshd -T sebelum memulai ulang SSH."
+
+- name: Jalankan handler bila konfigurasi SSH berubah
+  ansible.builtin.meta: flush_handlers
+
+- name: Tutup koneksi lama untuk menguji sesi SSH baru
+  ansible.builtin.meta: reset_connection
+
+- name: Verifikasi koneksi Ansible dengan pengaturan SSH akhir
+  ansible.builtin.wait_for_connection:
+    timeout: 60
+    sleep: 3
